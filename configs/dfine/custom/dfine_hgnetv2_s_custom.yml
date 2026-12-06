@@ -6,7 +6,8 @@ __include__: [
   '../include/dfine_hgnetv2.yml',
 ]
 
-output_dir: ./output/dfine_hgnetv2_s_custom
+output_dir: ./output/dfine_s_manikins
+use_amp: True
 
 
 DFINE:
@@ -34,32 +35,40 @@ optimizer:
   params:
     -
       params: '^(?=.*backbone)(?!.*norm|bn).*$'
-      lr: 0.0002
+      lr: 0.00005
     -
       params: '^(?=.*backbone)(?=.*norm|bn).*$'
-      lr: 0.0002
+      lr: 0.00005
       weight_decay: 0.
     -
       params: '^(?=.*(?:encoder|decoder))(?=.*(?:norm|bn|bias)).*$'
       weight_decay: 0.
 
-  lr: 0.0004
+  lr: 0.0001
   betas: [0.9, 0.999]
   weight_decay: 0.0001
 
 
-# Increase to search for the optimal ema
-epochs: 220
+# Static LR: base MultiStepLR from include/optimizer.yml (milestone 500 is never reached),
+# so after the 500-iter warmup the LR stays constant. To make it adaptive, add:
+# lr_scheduler: {type: ReduceLROnPlateau, mode: max, factor: 0.5, patience: 5, min_lr: 1.0e-6}
+
+# Stop when neither val AP50:95 nor AP50 improves for 15 epochs straight
+early_stopping:
+  patience: 15
+  min_delta: 0.001
+
+epochs: 100  # upper bound; early stopping usually ends sooner
 train_dataloader:
-  total_batch_size: 64
+  total_batch_size: 8
   dataset:
     transforms:
       policy:
-        epoch: 200
+        epoch: 90
   collate_fn:
-    stop_epoch: 200
+    stop_epoch: 90
     ema_restart_decay: 0.9999
     base_size_repeat: 20
 
 val_dataloader:
-  total_batch_size: 128
+  total_batch_size: 16

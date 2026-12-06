@@ -59,6 +59,19 @@ class DetSolver(BaseSolver):
                 print(f"best_stat: {best_stat}")
 
         best_stat_print = best_stat.copy()
+
+        # adaptive LR (ReduceLROnPlateau steps on val AP after each eval)
+        is_plateau = isinstance(self.lr_scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau)
+
+        # early stopping on val AP50:95 / AP50
+        es_cfg = args.yaml_cfg.get("early_stopping", None) or {}
+        es_patience = es_cfg.get("patience", None)
+        es_min_delta = float(es_cfg.get("min_delta", 0.0))
+        es_best = {"AP50:95": -1.0, "AP50": -1.0, "epoch": -1}
+        no_improve_epochs = 0
+        if es_patience:
+            print(f"Early stopping enabled: patience={es_patience}, min_delta={es_min_delta}")
+
         start_time = time.time()
         start_epoch = self.last_epoch + 1
         for epoch in range(start_epoch, args.epochs):
@@ -91,7 +104,8 @@ class DetSolver(BaseSolver):
                 output_dir=self.output_dir,
             )
 
-            if self.lr_warmup_scheduler is None or self.lr_warmup_scheduler.finished():
+            warmup_done = self.lr_warmup_scheduler is None or self.lr_warmup_scheduler.finished()
+            if warmup_done and not is_plateau:
                 self.lr_scheduler.step()
 
             self.last_epoch += 1
@@ -170,11 +184,41 @@ class DetSolver(BaseSolver):
                         self.load_resume_state(str(self.output_dir / "best_stg1.pth"))
                         print(f"Refresh EMA at epoch {epoch} with decay {self.ema.decay}")
 
+            ap, ap50 = test_stats["coco_eval_bbox"][0], test_stats["coco_eval_bbox"][1]
+
+            # adaptive LR: reduce when val AP50:95 plateaus (only after warmup)
+            if is_plateau and warmup_done:
+                old_lrs = [pg["lr"] for pg in self.optimizer.param_groups]
+                self.lr_scheduler.step(ap)
+                new_lrs = [pg["lr"] for pg in self.optimizer.param_groups]
+                if new_lrs != old_lrs:
+                    print(f"[LR] epoch {epoch}: val AP plateaued, LR {old_lrs} -> {new_lrs}")
+
+            # early stopping bookkeeping
+            improved = False
+            if ap > es_best["AP50:95"] + es_min_delta:
+                es_best["AP50:95"] = ap
+                improved = True
+            if ap50 > es_best["AP50"] + es_min_delta:
+                es_best["AP50"] = ap50
+                improved = True
+            if improved:
+                es_best["epoch"] = epoch
+                no_improve_epochs = 0
+            else:
+                no_improve_epochs += 1
+            print(
+                f"[EarlyStop] epoch {epoch}: AP={ap:.4f} AP50={ap50:.4f} | "
+                f"best={es_best} | no improvement for {no_improve_epochs} epoch(s)"
+            )
+
             log_stats = {
                 **{f"train_{k}": v for k, v in train_stats.items()},
                 **{f"test_{k}": v for k, v in test_stats.items()},
                 "epoch": epoch,
                 "n_parameters": n_parameters,
+                "lr": [pg["lr"] for pg in self.optimizer.param_groups],
+                "no_improve_epochs": no_improve_epochs,
             }
 
             if self.use_wandb:
@@ -200,6 +244,16 @@ class DetSolver(BaseSolver):
                                 coco_evaluator.coco_eval["bbox"].eval,
                                 self.output_dir / "eval" / name,
                             )
+
+            if es_patience and no_improve_epochs >= es_patience:
+                print(
+                    f"[EarlyStop] No improvement for {no_improve_epochs} epochs "
+                    f"(best at epoch {es_best['epoch']}: {es_best}). Stopping training."
+                )
+                if self.output_dir and dist_utils.is_main_process():
+                    with (self.output_dir / "log.txt").open("a") as f:
+                        f.write(json.dumps({"early_stop": True, "epoch": epoch, "best": es_best}) + "\n")
+                break
 
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
